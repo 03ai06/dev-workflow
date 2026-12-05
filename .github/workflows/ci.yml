@@ -1,0 +1,188 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 最小权限：只读仓库内容；fork PR 不会获得写权限或 Secrets
+permissions:
+  contents: read
+
+# PR 上取消过期运行；主干与手动触发保持串行，避免中断
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    name: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # 密钥扫描需要完整历史
+          fetch-depth: 0
+
+      # 内联探测技术栈，避免独立 job 里重复安装依赖
+      - name: Detect stack
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package.json ]; then stack=node
+          elif [ -f pyproject.toml ] || [ -f requirements.txt ]; then stack=python
+          elif [ -f go.mod ]; then stack=go
+          elif [ -f pom.xml ] || [ -f build.gradle ] || [ -f build.gradle.kts ]; then stack=java
+          else stack=none
+          fi
+          echo "stack=$stack" >> "$GITHUB_OUTPUT"
+          echo "Detected stack: $stack"
+
+      - name: No supported stack
+        if: steps.detect.outputs.stack == 'none'
+        run: echo "::warning::未检测到已知技术栈（package.json / pyproject.toml / go.mod / pom.xml），已跳过构建与测试"
+
+      # ---------- Node.js ----------
+      - name: Setup Node.js
+        if: steps.detect.outputs.stack == 'node'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: ${{ hashFiles('package-lock.json') != '' && 'npm' || '' }}
+
+      - name: Install (Node)
+        if: steps.detect.outputs.stack == 'node'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm ci
+          elif [ -f pnpm-lock.yaml ]; then
+            corepack enable && pnpm install --frozen-lockfile
+          elif [ -f yarn.lock ]; then
+            corepack enable && yarn install --immutable
+          else
+            npm install
+          fi
+
+      - name: Lint (Node)
+        if: steps.detect.outputs.stack == 'node'
+        run: npm run lint --if-present
+
+      - name: Test (Node)
+        if: steps.detect.outputs.stack == 'node'
+        run: npm test --if-present
+
+      - name: Build (Node)
+        if: steps.detect.outputs.stack == 'node'
+        run: npm run build --if-present
+
+      # ---------- Python ----------
+      - name: Setup Python
+        if: steps.detect.outputs.stack == 'python'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: ${{ hashFiles('requirements*.txt', 'pyproject.toml') != '' && 'pip' || '' }}
+
+      - name: Install (Python)
+        if: steps.detect.outputs.stack == 'python'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          if [ -f pyproject.toml ]; then pip install .; fi
+
+      - name: Lint (Python)
+        if: steps.detect.outputs.stack == 'python'
+        shell: bash
+        run: |
+          if python -c "import ruff" 2>/dev/null; then
+            ruff check .
+          else
+            echo "未安装 ruff，跳过 lint"
+          fi
+
+      - name: Test (Python)
+        if: steps.detect.outputs.stack == 'python'
+        shell: bash
+        run: |
+          if python -c "import pytest" 2>/dev/null && [ -d tests ]; then
+            python -m pytest -q
+          else
+            echo "未配置 pytest 或 tests 目录，跳过测试"
+          fi
+
+      # ---------- Go ----------
+      - name: Setup Go
+        if: steps.detect.outputs.stack == 'go'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: ${{ hashFiles('go.sum') != '' }}
+
+      - name: Test (Go)
+        if: steps.detect.outputs.stack == 'go'
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Build (Go)
+        if: steps.detect.outputs.stack == 'go'
+        run: go build ./...
+
+      # ---------- Java (Maven) ----------
+      - name: Setup Java (Maven)
+        if: steps.detect.outputs.stack == 'java' && hashFiles('pom.xml') != ''
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Build & Test (Maven)
+        if: steps.detect.outputs.stack == 'java' && hashFiles('pom.xml') != ''
+        run: mvn -B -ntp verify
+
+      # ---------- Java (Gradle) ----------
+      - name: Setup Java (Gradle)
+        if: steps.detect.outputs.stack == 'java' && hashFiles('pom.xml') == ''
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Build & Test (Gradle)
+        if: steps.detect.outputs.stack == 'java' && hashFiles('pom.xml') == ''
+        shell: bash
+        run: |
+          if [ -f gradlew ]; then
+            chmod +x gradlew && ./gradlew build --no-daemon
+          else
+            gradle build --no-daemon
+          fi
+
+      # ---------- 安全：密钥扫描（必过） ----------
+      - name: Secret scan (gitleaks)
+        run: |
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest \
+            detect --source /repo --redact --verbose --exit-code 1
+
+      # ---------- 产物留存，仅用于排障 ----------
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ github.sha }}
+          path: |
+            dist
+            build
+            target
+          if-no-files-found: ignore
+          retention-days: 7
