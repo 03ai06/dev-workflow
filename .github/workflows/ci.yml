@@ -26,6 +26,8 @@ jobs:
         with:
           # 密钥扫描需要完整历史
           fetch-depth: 0
+          # 不把 token 留在 git 配置里，降低 fork PR 泄露风险
+          persist-credentials: false
 
       # 内联探测技术栈，避免独立 job 里重复安装依赖
       - name: Detect stack
@@ -57,6 +59,9 @@ jobs:
       - name: Install (Node)
         if: steps.detect.outputs.stack == 'node'
         shell: bash
+        env:
+          # 避免 corepack 在 CI 中等待交互式确认
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
         run: |
           set -euo pipefail
           if [ -f package-lock.json ]; then
@@ -96,13 +101,16 @@ jobs:
           set -euo pipefail
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          if [ -f pyproject.toml ]; then pip install .; fi
+          # 只有可安装的 Python 项目才执行 pip install .，避免纯工具配置的 pyproject 报错
+          if [ -f pyproject.toml ] && grep -Eq '^\[(project|build-system)\]' pyproject.toml; then
+            pip install .
+          fi
 
       - name: Lint (Python)
         if: steps.detect.outputs.stack == 'python'
         shell: bash
         run: |
-          if python -c "import ruff" 2>/dev/null; then
+          if command -v ruff >/dev/null 2>&1; then
             ruff check .
           else
             echo "未安装 ruff，跳过 lint"
@@ -112,10 +120,13 @@ jobs:
         if: steps.detect.outputs.stack == 'python'
         shell: bash
         run: |
-          if python -c "import pytest" 2>/dev/null && [ -d tests ]; then
+          if [ -d tests ]; then
+            if ! python -c "import pytest" 2>/dev/null; then
+              pip install pytest
+            fi
             python -m pytest -q
           else
-            echo "未配置 pytest 或 tests 目录，跳过测试"
+            echo "未找到 tests 目录，跳过测试"
           fi
 
       # ---------- Go ----------
@@ -170,13 +181,21 @@ jobs:
 
       # ---------- 安全：密钥扫描（必过） ----------
       - name: Secret scan (gitleaks)
+        # 即使前面步骤失败也执行，确保密钥门禁一定生效
+        if: always()
         run: |
-          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest \
+          docker run --rm \
+            -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory \
+            -e GIT_CONFIG_VALUE_0=/repo \
+            -v "$PWD:/repo" \
+            zricethezav/gitleaks:v8.30.1 \
             detect --source /repo --redact --verbose --exit-code 1
 
       # ---------- 产物留存，仅用于排障 ----------
       - name: Upload build artifacts
-        if: always()
+        # 仅主干构建留档，避免 PR 反复上传占配额
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@v4
         with:
           name: build-${{ github.sha }}
